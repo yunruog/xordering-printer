@@ -100,6 +100,36 @@ class WorkerTest(unittest.TestCase):
             time.sleep(0.05)
         return mock.count(needle)
 
+    def test_idle_polling_backs_off_and_a_ticket_speeds_it_up(self):
+        from xordering_printer import worker as worker_mod
+
+        w = self.worker
+        base = w.base_interval()
+        w.step()
+        self.assertEqual(w.poll_interval, base)  # just started: fast
+        w.active_at -= worker_mod.ACTIVE_FOR + 1  # quiet for a while
+        intervals = []
+        for _ in range(8):
+            w.step()
+            intervals.append(w.poll_interval)
+        self.assertEqual(intervals, sorted(intervals))
+        self.assertGreater(intervals[1], base)
+        self.assertEqual(intervals[-1], worker_mod.IDLE_POLL_MAX)
+        self.assertLess(worker_mod.IDLE_POLL_MAX, 60)  # the dashboard calls a computer online for 60 s after a poll
+        self.assertFalse(w.poll_due())
+        # Between polls nothing is asked of the server, but a ticket already received still prints.
+        self.server.add("j9", "p0", 2009)
+        w.step(poll=False)
+        self.assertIsNone(self.store.get("j9"))
+        w.step()
+        self.assertEqual(self.wait_count(self.mocks[0], "#2009", 1), 1)
+        self.assertEqual(w.poll_interval, base)  # a ticket: fast again
+        self.assertEqual(self.server.jobs["j9"]["status"], "printed")
+
+    def test_unchanged_status_is_not_resent_every_round(self):
+        self.rounds(5)
+        self.assertEqual(len(self.server.statuses), 1)
+
     def test_prints_once_per_printer_and_reports(self):
         self.server.add("j1", "p0", 2001)
         self.server.add("j2", "p1", 2001)

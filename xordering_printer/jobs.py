@@ -141,8 +141,9 @@ class JobStore:
     def mark_reported(self, job_id: str) -> None:
         self.db.execute("update jobs set reported = 1 where id = ?", (job_id,))
 
-    def failures_to_report(self, every: float = 60.0) -> List[sqlite3.Row]:
-        """Queued jobs that failed and whose failure the server hasn't heard about lately."""
+    def failures_to_report(self, every: float = 300.0) -> List[sqlite3.Row]:
+        """Queued jobs that failed and whose failure the server hasn't heard about lately (the first
+        failure right away, then at most every 5 minutes while the ticket keeps waiting)."""
         return self.db.execute(
             "select * from jobs where (state = 'queued' and attempts > 0 and (failure_reported_at is null or failure_reported_at < ?))"
             " or (state = 'failed' and failure_reported_at is null)",
