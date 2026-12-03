@@ -3,6 +3,15 @@ XOrdering 后厨小票打印程序 · Kitchen ticket printer for XOrdering (Wind
 下载 `XOrderingPrinter.exe`，双击运行即可（无需安装其他软件）。安装步骤见 [README](https://github.com/yunruog/xordering-printer#readme)。
 Download `XOrderingPrinter.exe` and double-click it; nothing else to install. Setup steps: see the README.
 
+**0.4.2**
+- 空闲时少查服务器：有动静（新小票、打印机或暂停变化、预览、窗口操作、启动、恢复联网）后 2 分钟内每 4 秒查一次，
+  之后逐步放慢到最多每 15 秒一次；有新单立刻回到 4 秒。安静一段时间后的第一张单最多晚约 15 秒打印。
+  Polls less while idle: every 4 s for 2 minutes after any activity, then slowing to at most every 15 s; a new
+  ticket brings it back to 4 s at once. The first order after a quiet spell prints at most ~15 s later.
+- 状态没变化时每 15 分钟上报一次（原来每分钟）；打印机故障时同一张小票的失败每 5 分钟报一次（原来每分钟）。
+  Unchanged status is reported every 15 minutes (was every minute); a failing ticket is reported every 5 minutes
+  while the printer is down (was every minute).
+
 **0.4.1**
 - 小票的税那一行显示税率：“Tax (8.5%)  1.02”。税率是下单时的税率（后台 设置 → 餐厅 → 销售税），之后改税率不影响已下的单；
   税率去掉多余的零（8.5%、10%、7.25%），金额和 Subtotal、TOTAL 右对齐。

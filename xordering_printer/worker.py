@@ -1,10 +1,16 @@
 """The print loop, every few seconds: poll the server, print what's due, report back.
 
+The loop runs every pollSeconds (3-5 s); the server is polled that often while there is activity (a
+ticket received, a change on the dashboard or in this window, start-up) and for ACTIVE_FOR after it.
+When idle the poll interval grows by IDLE_BACKOFF up to IDLE_POLL_MAX (15 s: the first order after a
+quiet spell prints at most ~15 s later, and the dashboard still sees the computer online, < 60 s).
+Printing, retries and the window's status stay on the fast loop; they need no server call.
+
     poll    print_device_poll: the restaurant, its printers (cached for offline use) and the
             tickets for this computer. New ones are stored in jobs.db before anything else.
     print   each due ticket on its printer. A printer that fails is skipped for the rest of the
             round; its tickets wait (back-off up to 30 s) and print when it is back.
-    report  printed tickets (until the server has it), failures (at most once a minute per ticket).
+    report  printed tickets (until the server has it), failures (the first at once, then at most every 5 min per ticket).
 
 No internet: tickets already received still print, reports wait, and orders placed meanwhile come
 in with the next successful poll. Printer offline: tickets wait in jobs.db. Neither loses a ticket.
@@ -43,6 +49,12 @@ CONNECTION_SAMPLE = 15.0
 # Failures after which part of the ticket may have printed: these use up one of the job's MAX_TRIES.
 # The others (printer off, busy, in use by the POS, out of paper, reset before reading) only wait.
 MAYBE_PRINTED = ("partial", "lost", "driver")
+# Server polling: fast (pollSeconds) for ACTIVE_FOR after activity, then backing off to IDLE_POLL_MAX.
+ACTIVE_FOR = 120.0
+IDLE_BACKOFF = 1.5
+IDLE_POLL_MAX = 15.0
+# Unchanged printer status is sent again at most this often (a change is sent right away).
+STATUS_HEARTBEAT = 900.0
 
 
 def describe_printer(printer: Dict[str, Any]) -> str:
@@ -78,6 +90,33 @@ class Worker:
         self.preview_done: Optional[str] = None
         self.status_sent: Optional[str] = None
         self.status_sent_at = 0.0
+        self.active_at = time.time()  # start-up counts as activity
+        self.poll_interval = 0.0
+        self.next_poll_at = 0.0
+
+    # --- adaptive polling --------------------------------------------------------------------
+
+    def base_interval(self) -> float:
+        return float(self.cfg.get("pollSeconds") or 4)
+
+    def note_activity(self) -> None:
+        """Something happened: poll at the fast rate again, starting now."""
+        self.active_at = time.time()
+        self.poll_interval = self.base_interval()
+        self.next_poll_at = 0.0
+
+    def schedule_poll(self) -> None:
+        """After a poll: fast while active (or a pause from this window waits to be sent), else back off."""
+        now = time.time()
+        base = self.base_interval()
+        if now - self.active_at < ACTIVE_FOR or self.cfg.get("pausePending"):
+            self.poll_interval = base
+        else:
+            self.poll_interval = min(IDLE_POLL_MAX, max(base, self.poll_interval * IDLE_BACKOFF))
+        self.next_poll_at = now + self.poll_interval
+
+    def poll_due(self) -> bool:
+        return time.time() >= self.next_poll_at
 
     # --- config ----------------------------------------------------------------------------
 
@@ -86,6 +125,7 @@ class Worker:
         if m != self.cfg_mtime:
             self.cfg = config.load()
             self.cfg_mtime = m
+            self.note_activity()  # changed in the window (sign-in, pause, printer set-up): poll now
 
     def _save(self, **changes: Any) -> None:
         self.cfg = config.update(**changes)
@@ -96,7 +136,9 @@ class Worker:
 
     # --- one round ---------------------------------------------------------------------------
 
-    def step(self) -> None:
+    def step(self, poll: bool = True) -> None:
+        """One round. poll=False (run_forever, between idle polls): print and report without asking
+        the server for new tickets."""
         self.reload_config()
         self.sample_connections()
         token = self.cfg.get("deviceToken")
@@ -117,7 +159,11 @@ class Worker:
             self.state = "revoked"
             return
         client = self.client_factory(self.cfg)
-        online = self.poll(client, token)
+        if poll:
+            online = self.poll(client, token)
+            self.schedule_poll()
+        else:
+            online = self.state == "ok"  # as of the last poll; reports and status changes still go out
         if not online:
             self.sync_pause(None, token, None)
         if self.state == "revoked":
@@ -149,6 +195,7 @@ class Worker:
             return False
         if self.state == "offline":
             self.log.info("server reachable again")
+            self.note_activity()
         self.state = "ok"
         self.last_error = None
         self.last_poll_ok = time.time()
@@ -163,16 +210,19 @@ class Worker:
             changes["deviceName"] = device["name"]
         if changes:
             self._save(**changes)
+            self.note_activity()  # printers changed on the dashboard: a test page may follow
         self.sync_pause(client, token, res.get("paused") if "paused" in res else None)
         preview = res.get("previewRequestedAt")
         if preview and preview != self.preview_done:
             self.preview_done = preview
+            self.note_activity()
             self.upload_preview(client, token)
         jobs = res.get("jobs") or []
         listed = set()
         for job in jobs:
             listed.add(job["id"])
             if self.store.add(job):
+                self.note_activity()
                 self.log.info("ticket received: order #%s on %s (%s)", (job.get("order") or {}).get("number"), self.printers().get(job["printerId"], {}).get("name", job["printerId"]), job.get("reason"))
             else:
                 row = self.store.get(job["id"])
@@ -284,6 +334,7 @@ class Worker:
         if server_paused is not None and bool(server_paused) != bool(self.cfg.get("paused")):
             self.log.info("printing %s on the dashboard", "paused" if server_paused else "resumed")
             self._save(paused=bool(server_paused))
+            self.note_activity()
 
     # --- printers that keep failing --------------------------------------------------------
 
@@ -359,10 +410,11 @@ class Worker:
         return {"version": VERSION, "printers": printers, "queue": self.store.counts(), "paused": bool(self.cfg.get("paused")), "problems": problems}
 
     def send_status(self, client: api.Client, token: str) -> None:
-        """Printer states (paper out, cover open, …) for the dashboard: on a change, else every minute."""
+        """Printer states (paper out, cover open, …) for the dashboard: on a change, else every
+        STATUS_HEARTBEAT (the poll itself is the computer's heartbeat)."""
         st = self.status_payload()
         key = json.dumps({"printers": st["printers"], "queued": st["queue"].get("queued"), "paused": st["paused"], "problems": st["problems"]}, sort_keys=True)
-        if key == self.status_sent and time.time() - self.status_sent_at < 60:
+        if key == self.status_sent and time.time() - self.status_sent_at < STATUS_HEARTBEAT:
             return
         try:
             client.status(token, st)
@@ -431,7 +483,7 @@ class Worker:
         while True:
             started = time.time()
             try:
-                self.step()
+                self.step(poll=self.poll_due())
             except Exception:  # never die on one bad round: log it and go on
                 self.log.exception("print round failed")
             self.write_status()
